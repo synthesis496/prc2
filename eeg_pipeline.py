@@ -12,6 +12,7 @@ import random
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Iterator
 
 import numpy as np
 
@@ -22,7 +23,7 @@ from reservoir2 import FourPillarCore
 class NumericRecording:
     channel_names: tuple
     sampling_rate_hz: float
-    samples: object
+    samples: Iterator[np.ndarray]
 
 
 def _float_row(row):
