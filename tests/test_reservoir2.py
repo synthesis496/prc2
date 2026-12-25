@@ -1,5 +1,36 @@
 import numpy as np
-from reservoir2 import FiniteAreaEnvelope, FourPillarCore, WarpedFibonacciClock
+from reservoir2 import (
+    FiniteAreaEnvelope,
+    FourPillarCore,
+    PHI,
+    WarpedFibonacciClock,
+    _fibonacci_symbol,
+    fibonacci_word,
+)
+
+
+def test_sturmian_clock_symbols_match_fibonacci_word_prefix():
+    word = fibonacci_word(5000)
+    clock = WarpedFibonacciClock()
+    for idx, symbol in enumerate(word):
+        assert _fibonacci_symbol(idx) == symbol
+        scale = 1.0 if symbol == "A" else PHI
+        jac = clock.jacobians[idx % len(clock.jacobians)]
+        dt, _ = clock.step(idx)
+        assert dt == clock.t0 * scale * jac
+
+
+def test_clock_memory_does_not_grow_with_step_count():
+    clock = WarpedFibonacciClock()
+    attributes = set(vars(clock))
+    jacobian_count = len(clock.jacobians)
+
+    for idx in range(100_000):
+        clock.step(idx)
+
+    assert set(vars(clock)) == attributes
+    assert len(clock.jacobians) == jacobian_count
+    assert not hasattr(clock, "_word")
 
 
 def test_warped_clock_steps_are_positive_and_monotonic():
