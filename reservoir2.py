@@ -120,6 +120,7 @@ class FourPillarCore:
         input_scale=0.25,
         knot_count=32,
         seed=42,
+        channel_names=None,
     ):
         if n_qudits < 1 or d < 1:
             raise ValueError("n_qudits and d must be positive integers")
@@ -135,6 +136,9 @@ class FourPillarCore:
         self.gamma_anti = float(gamma_anti)
         self.orbit_radius = float(orbit_radius)
         self.input_scale = float(input_scale)
+        self.channel_names = tuple(channel_names) if channel_names is not None else None
+        if self.channel_names is not None and len(self.channel_names) != self.dim:
+            raise ValueError("channel_names length must equal the state dimension")
 
         indices = np.arange(self.dim)
         starts = (indices // self.d) * self.d
@@ -157,6 +161,56 @@ class FourPillarCore:
         psi0 = rng.standard_normal(self.dim) + 1j * rng.standard_normal(self.dim)
         self._psi0 = (psi0 / (np.linalg.norm(psi0) + 1e-12)) * self.orbit_radius
         self.psi = self._psi0.copy()
+        self._paired_channel_mode = False
+
+    @classmethod
+    def for_paired_channels(
+        cls,
+        channel_pairs,
+        sampling_rate_hz,
+        target_frequency_hz=None,
+        **kwargs,
+    ):
+        """Create a one-block core for homologous (left, right) channel pairs.
+
+        Coordinates are ordered as all left channels followed by right channels
+        in reverse pair order, so the block-reversal mirror swaps each pair.
+        The vector input map is the identity, which commutes exactly with M.
+        """
+        pairs = tuple(tuple(pair) for pair in channel_pairs)
+        if not pairs or any(
+            len(pair) != 2
+            or any(not isinstance(name, str) or not name.strip() for name in pair)
+            for pair in pairs
+        ):
+            raise ValueError("channel_pairs must contain one or more (left, right) pairs")
+        names = tuple(pair[0] for pair in pairs) + tuple(
+            pair[1] for pair in reversed(pairs)
+        )
+        if len({name.casefold() for name in names}) != len(names):
+            raise ValueError("channel names must be unique")
+        if any(name in kwargs for name in ("n_qudits", "d", "channel_names")):
+            raise ValueError("paired-channel layout determines dimensions and channel names")
+        requested_t0 = kwargs.pop("t0", 0.08)
+        beta = kwargs.get("beta", PHI)
+        k_char = kwargs.get("k_char", 1.0)
+        calibrated_t0 = calibrate_t0_for_sampling_rate(
+            sampling_rate_hz,
+            target_frequency_hz,
+            t0=requested_t0,
+            n_qudits=1,
+            k_char=k_char,
+            beta=beta,
+        )
+        core = cls(n_qudits=1, d=len(names), t0=calibrated_t0,
+                   channel_names=names, **kwargs)
+        symmetric_state = core.split_symmetry(core._psi0)[0]
+        core._psi0 = core.orbit_radius * np.exp(1j * np.angle(symmetric_state))
+        core.psi = core._psi0.copy()
+        core.channel_input_weights = np.ones(core.dim, dtype=np.float64)
+        core.channel_input_weights.setflags(write=False)
+        core._paired_channel_mode = True
+        return core
 
     def reset(self):
         self.clock.reset()
@@ -178,6 +232,20 @@ class FourPillarCore:
         if not np.isfinite(val):
             raise ValueError("u must be finite")
 
+        return self._step_with_input(t_idx, scalar_value=val)
+
+    def step_channels(self, samples, t_idx):
+        """Advance one sample in the configured homologous-channel layout."""
+        if not self._paired_channel_mode:
+            raise RuntimeError("step_channels requires for_paired_channels()")
+        values = np.asarray(samples, dtype=np.float64)
+        if values.shape != (self.dim,):
+            raise ValueError(f"samples must have shape ({self.dim},)")
+        if not np.all(np.isfinite(values)):
+            raise ValueError("samples must be finite")
+        return self._step_with_input(t_idx, channel_values=values)
+
+    def _step_with_input(self, t_idx, scalar_value=None, channel_values=None):
         dt, u_exact = self.clock.step(t_idx)
         env_gain = 1.0 + self.envelope.evaluate(self.clock.tau_elapsed)
         psi_sym, psi_anti = self.split_symmetry(self.psi)
@@ -186,7 +254,13 @@ class FourPillarCore:
         psi_sym = psi_sym * rotor
         psi_anti = psi_anti * rotor
 
-        drive = self.input_scale * env_gain * np.tanh(val) * self.w_in
+        if channel_values is None:
+            drive = self.input_scale * env_gain * np.tanh(scalar_value) * self.w_in
+        else:
+            drive = (
+                self.input_scale * env_gain
+                * self.channel_input_weights * np.tanh(channel_values)
+            )
         drive_sym, drive_anti = self.split_symmetry(drive)
 
         mag = np.abs(psi_sym) + 1e-12
@@ -197,12 +271,16 @@ class FourPillarCore:
 
         self.psi = psi_sym + psi_anti
         residual = float(np.linalg.norm(psi_anti))
+        radial_excursion = float(
+            np.linalg.norm(np.abs(psi_sym) - self.orbit_radius)
+        )
         coherence = float(np.real(np.vdot(self.mode_weights, psi_sym)) / (np.sum(self.mode_weights) + 1e-12))
 
         return {
             "psi_sym": psi_sym,
             "psi_anti": psi_anti,
             "residual": residual,
+            "radial_excursion": radial_excursion,
             "coherence": coherence,
             "dt": dt,
             "u_exact": u_exact,
@@ -213,3 +291,46 @@ class FourPillarCore:
         for idx, sample in enumerate(stream):
             outputs.append(self.step(sample, idx))
         return outputs
+
+
+def calibrate_t0_for_sampling_rate(
+    sampling_rate_hz,
+    target_frequency_hz=None,
+    *,
+    t0=0.08,
+    n_qudits=8,
+    k_char=1.0,
+    beta=PHI,
+):
+    """Return a t0 satisfying the sufficient Nyquist bound in THEORY.md (2)."""
+    fs = float(sampling_rate_hz)
+    if not np.isfinite(fs) or not 250.0 <= fs <= 2000.0:
+        raise ValueError("sampling_rate_hz must be within 250..2000 Hz")
+    target = 0.45 * fs if target_frequency_hz is None else float(target_frequency_hz)
+    if not np.isfinite(target) or not 0.0 < target < fs / 2.0:
+        raise ValueError("target_frequency_hz must be positive and below Nyquist")
+    try:
+        k_char = float(k_char)
+        beta = float(beta)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("k_char and beta must be finite numeric values") from exc
+    if (
+        not isinstance(n_qudits, (int, np.integer))
+        or n_qudits < 1
+        or not np.isfinite(k_char)
+        or k_char <= 0.0
+        or not np.isfinite(beta)
+        or beta == 0.0
+    ):
+        raise ValueError("n_qudits and k_char must be positive; beta must be finite and nonzero")
+    requested = float(t0)
+    if not np.isfinite(requested) or requested <= 0.0:
+        raise ValueError("t0 must be finite and positive")
+    omega_factor = abs(beta) * (
+        1.0 + math.log1p((int(n_qudits) - 1) / k_char) / math.log(PHI)
+    )
+    calibrated = min(requested, (2.0 * math.pi * target / fs) / (PHI * omega_factor))
+    phase_increment = PHI * calibrated * omega_factor
+    if phase_increment > 2.0 * math.pi * target / fs:
+        raise ValueError("unable to satisfy sampling-rate phase bound")
+    return calibrated
