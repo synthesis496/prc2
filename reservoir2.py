@@ -1,3 +1,4 @@
+import math
 import numpy as np
 
 PHI = (1.0 + np.sqrt(5.0)) / 2.0
@@ -26,6 +27,14 @@ def fibonacci_word(n, chars=("A", "B")):
     return word
 
 
+def _fibonacci_symbol(t):
+    return (
+        "A"
+        if math.floor((t + 2) / PHI) - math.floor((t + 1) / PHI) == 1
+        else "B"
+    )
+
+
 def log_phi_spectrum(n_qudits, d, beta=PHI, k_char=1.0, damp_exp=0.35):
     k = np.arange(n_qudits, dtype=np.float64)
     theta_phi = np.log1p(k / k_char) / np.log(PHI)
@@ -46,7 +55,6 @@ class WarpedFibonacciClock:
         knots = distinct_fib_knots(knot_count) * self.t0
         gaps = np.diff(knots)
         self.jacobians = gaps[0] / gaps
-        self._word = fibonacci_word(self.word_block)
         self.u_exact = 0.0
         self.tau_elapsed = 0.0
 
@@ -57,9 +65,7 @@ class WarpedFibonacciClock:
     def step(self, t_idx):
         if t_idx < 0:
             raise ValueError("t_idx must be non-negative")
-        if t_idx >= len(self._word):
-            self._word = fibonacci_word(t_idx + self.word_block)
-        scale = 1.0 if self._word[t_idx] == "A" else PHI
+        scale = 1.0 if _fibonacci_symbol(t_idx) == "A" else PHI
         jac = self.jacobians[t_idx % len(self.jacobians)]
         dt_warped = self.t0 * scale * jac
         self.tau_elapsed += dt_warped
